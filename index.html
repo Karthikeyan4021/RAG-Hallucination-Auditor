@@ -1,0 +1,118 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>RAG Hallucination Auditor</title>
+<style>
+:root{--bg:#f4f6f8;--card:#fff;--ink:#172430;--line:#c5d0d8;--acc:#3d4db7;--ok:#d6f1df;--bad:#fbd9d6;--unk:#fdecc4;color-scheme:light}
+@media(prefers-color-scheme:dark){:root{--bg:#10171e;--card:#19232d;--ink:#e5edf3;--line:#354552;--acc:#8d9bff;--ok:#1c4730;--bad:#5a2a2a;--unk:#574619;color-scheme:dark}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 system-ui,sans-serif}
+main{max-width:760px;margin:auto;padding:20px 16px}
+label{display:block;font-weight:600;margin:14px 0 6px}
+textarea{width:100%;height:130px;padding:10px;font:inherit;color:var(--ink);background:var(--card);border:1px solid var(--line);border-radius:8px}
+button{margin:12px 8px 0 0;padding:10px 16px;font:600 1rem system-ui;border:0;border-radius:8px;background:var(--acc);color:var(--bg);cursor:pointer}
+button:disabled{opacity:.5}
+article{margin:10px 0;padding:12px;border-radius:8px}
+.Supported{background:var(--ok)}.Contradicted{background:var(--bad)}.Unverified{background:var(--unk)}
+</style>
+</head>
+<body>
+<main>
+<h1>RAG Hallucination Auditor</h1>
+<p>Checks each sentence of an AI answer against your source document. The models run in your browser; the first run downloads them.</p>
+<label for="d">Source document</label>
+<textarea id="d">Acme offers 20 days of paid leave per year. Unused leave expires on 31 December. Employees may work remotely two days per week. Laptops are replaced every four years.</textarea>
+<label for="a">AI-generated answer to audit</label>
+<textarea id="a">Employees get 20 days of paid leave each year. Unused leave carries over to the next year. The company pays for gym memberships.</textarea>
+<button id="run">Audit answer</button><button id="eval">Run evaluation</button>
+<p id="status" aria-live="polite"></p>
+<div id="out"></div>
+</main>
+<script type="module">
+const $=id=>document.getElementById(id);
+const sentences=t=>(t.match(/[^.!?\n]+(?:\.\d[^.!?\n]*)*[.!?]?/g)||[]).map(s=>s.trim()).filter(Boolean);
+const words=t=>t.toLowerCase().match(/[a-z0-9]+/g)||[];
+let models;
+
+function load(){
+  return models??=(async()=>{
+    $("status").textContent="Downloading models…";
+    const T=await import("https://cdn.jsdelivr.net/npm/@huggingface/transformers@3.0.2");
+    const name="Xenova/nli-deberta-v3-xsmall";
+    const [embed,tok,nli]=await Promise.all([
+      T.pipeline("feature-extraction","Xenova/all-MiniLM-L6-v2"),
+      T.AutoTokenizer.from_pretrained(name),
+      T.AutoModelForSequenceClassification.from_pretrained(name,{dtype:"q8"})]);
+    return{embed,tok,nli};
+  })().catch(e=>{models=undefined;throw e});
+}
+function bm25(query,docs){
+  const D=docs.map(words),avg=D.reduce((s,d)=>s+d.length,0)/D.length;
+  return D.map(d=>[...new Set(words(query))].reduce((s,q)=>{
+    const f=d.filter(w=>w===q).length,n=D.filter(x=>x.includes(q)).length;
+    return s+Math.log(1+(D.length-n+.5)/(n+.5))*f*2.2/(f+1.2*(.25+.75*d.length/avg));
+  },0));
+}
+const embedAll=async(m,list)=>(await m.embed(list,{pooling:"mean",normalize:true})).tolist();
+// Reciprocal rank fusion of keyword and semantic rankings
+function retrieve(claim,vec,chunks,vecs,k=3){
+  const rank=scores=>{const order=scores.map((s,i)=>[s,i]).sort((a,b)=>b[0]-a[0]).map(x=>x[1]);return chunks.map((_,i)=>order.indexOf(i))};
+  const lex=rank(bm25(claim,chunks));
+  const sem=rank(vecs.map(v=>v.reduce((s,x,i)=>s+x*vec[i],0)));
+  return chunks.map((c,i)=>[1/(60+lex[i])+1/(60+sem[i]),c]).sort((a,b)=>b[0]-a[0]).slice(0,k).map(x=>x[1]);
+}
+async function judge(m,premise,claim){
+  const {logits}=await m.nli(m.tok(premise,{text_pair:claim,truncation:true}));
+  const exp=Array.from(logits.data,Math.exp),sum=exp.reduce((a,b)=>a+b);
+  const p={};exp.forEach((x,i)=>p[m.nli.config.id2label[i].toLowerCase()]=x/sum);
+  return p;
+}
+async function audit(doc,answer){
+  const m=await load(),chunks=sentences(doc),claims=sentences(answer);
+  if(!chunks.length||!claims.length)throw new Error("Add both a document and an answer.");
+  const vecs=await embedAll(m,chunks),cv=await embedAll(m,claims),results=[];
+  for(const [i,claim] of claims.entries()){
+    $("status").textContent=`Checking claim ${i+1} of ${claims.length}…`;
+    let yes={v:0},no={v:0};
+    for(const c of retrieve(claim,cv[i],chunks,vecs)){
+      const p=await judge(m,c,claim);
+      if(p.entailment>yes.v)yes={v:p.entailment,c};
+      if(p.contradiction>no.v)no={v:p.contradiction,c};
+    }
+    const label=yes.v>=.7&&yes.v>=no.v?"Supported":no.v>=.7?"Contradicted":"Unverified";
+    const best=label==="Supported"?yes:label==="Contradicted"?no:null;
+    results.push({claim,label,evidence:best?.c,confidence:best?.v});
+  }
+  return results;
+}
+function card(label,lines){
+  const el=document.createElement("article");el.className=label;
+  lines.forEach(t=>{const d=document.createElement("div");d.textContent=t;el.append(d)});
+  $("out").append(el);
+}
+async function guard(job){
+  $("run").disabled=$("eval").disabled=true;$("out").textContent="";
+  try{await job()}catch(e){$("status").textContent="Audit failed: "+e.message}
+  $("run").disabled=$("eval").disabled=false;
+}
+$("run").onclick=()=>guard(async()=>{
+  const r=await audit($("d").value,$("a").value);
+  r.forEach(x=>card(x.label,[x.label+": "+x.claim,x.evidence?`Evidence (${Math.round(x.confidence*100)}%): ${x.evidence}`:"No strong evidence found."]));
+  $("status").textContent=`${r.filter(x=>x.label==="Supported").length} of ${r.length} claims supported.`;
+});
+const DOC="The warranty lasts two years. Returns are accepted within 30 days. Shipping is free for orders above 50 dollars. The device is not waterproof. Support is available on weekdays only.";
+const TESTS=[["The warranty covers two years.","Supported"],["The warranty lasts five years.","Contradicted"],["You can return items within 30 days.","Supported"],["The device is waterproof.","Contradicted"],["Support is open every day, including weekends.","Contradicted"],["Orders over 50 dollars ship free.","Supported"],["The device comes in three colors.","Unverified"],["The company was founded in 2010.","Unverified"]];
+$("eval").onclick=()=>guard(async()=>{
+  let ok=0;
+  for(const [claim,want] of TESTS){
+    const [x]=await audit(DOC,claim);
+    if(x.label===want)ok++;
+    card(x.label,[claim,`Predicted ${x.label}, expected ${want}`]);
+  }
+  $("status").textContent=`Accuracy: ${ok} of ${TESTS.length} on a small built-in test set.`;
+});
+</script>
+</body>
+</html>
